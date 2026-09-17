@@ -1,16 +1,49 @@
-"""Quick manual test: build a DataLoader over SimSearchDataset and print one batch's
-shapes. Run from surya_local: python main.py"""
+"""SimSiam baseline (simple, first pass): frozen Surya encoder + randomly
+initialized SimSiam projection/prediction heads, run via Lightning's predict path
+(Trainer.predict + predict_step) -- no training yet, this is a sanity/shape check.
+Lightning's predict loop already runs under no_grad/inference_mode and never
+touches an optimizer; `requires_grad_(False)` on the encoder's params and the
+`@torch.no_grad()` on predict_step are an explicit belt-and-suspenders guarantee
+that nothing here updates the (frozen) encoder. The heads are untrained, so the
+reported SimSiam loss is only a wiring check, not a meaningful number yet.
+"""
 
 from pathlib import Path
 
+import lightning as L
 import torch
+import torch.nn.functional as F
 import wandb
-from simsearch import SimSearchBaseline, SimSearchDataset, load_suryafm
+from simsearch import SimSearchBaseline, SimSearchDataset, SimSiamModel, load_suryafm
 from torch.utils.data import DataLoader
 from workshop_infrastructure.utils import build_scalers
 
 wandb.init(project="simsearch-surya-baseline")
 
+
+class SimSiamLightning(L.LightningModule):
+    """Predict-only wrapper around SimSiamModel. No training_step,
+    validation_step, or configure_optimizers -- this module is never fit()."""
+
+    def __init__(self, model: torch.nn.Module):
+        super().__init__()
+        self.model = model
+
+    def forward(self, batch):
+        return self.model(batch)
+
+    @torch.no_grad()
+    def predict_step(self, batch, batch_idx):
+        output = self(batch)  # SimSiamOutput: p, p_aug, z, z_aug
+
+        loss = 0.5 * (
+            -F.cosine_similarity(output.p, output.z_aug, dim=-1).mean()
+            - F.cosine_similarity(output.p_aug, output.z, dim=-1).mean()
+        )
+        return {"simsiam_loss": loss.item()}
+
+
+# --- Dataset ---
 datapath = Path("/Volumes/SwRI_SSD/research/ml_models/suryaworkshop/")
 
 scalers = build_scalers(info=str(datapath / "assets" / "scalers.yaml"))
@@ -47,48 +80,29 @@ dataset = SimSearchDataset(
 )
 print("dataset length:", len(dataset))
 
-loader = DataLoader(dataset, batch_size=1, num_workers=0)
+BATCH_SIZE = 2  # >1 since SimSiamModel's heads use BatchNorm1d
+loader = DataLoader(dataset, batch_size=BATCH_SIZE, num_workers=0)
 
-if torch.cuda.is_available():
-    device = torch.device("cuda")
-elif torch.backends.mps.is_available():
-    device = torch.device("mps")
-else:
-    device = torch.device("cpu")
-print("device:", device)
-
+# --- Model ---
 model = load_suryafm(
     {"pretrained_path": str(datapath / "assets" / "surya.366m.v1.pt")}
 )  # full backbone
-model.eval()
-model.to(device)
-baseline = SimSearchBaseline(model)
 
+for param in model.parameters():
+    param.requires_grad_(False)  # frozen encoder: inference only, no backprop
+
+surya_model = SimSearchBaseline(model)
+simsiam = SimSiamModel(surya_model, embed_dim=model.embed_dim)
+predictor = SimSiamLightning(simsiam)
+
+# --- Run ---
 MAX_BATCHES = 10
 
-with torch.no_grad():
-    for i, batch in enumerate(loader):
-        print(f"batch {i + 1}/{MAX_BATCHES}", end="\r")
-        batch = type(batch)(*(x.to(device) if torch.is_tensor(x) else x for x in batch))
-        output = baseline(batch)  # masked-mean-pooled embeddings, ts and ts_aug
-        similarity = torch.nn.functional.cosine_similarity(
-            output.out, output.out_aug, dim=-1
-        )
-        print(
-            f"batch {i}: augmentation={batch.augmentation} "
-            f"out={output.out.shape} out_aug={output.out_aug.shape} "
-            f"num_patches={output.num_patches} num_patches_aug={output.num_patches_aug} "
-            f"similarity={similarity}"
-        )
-        wandb.log(
-            {
-                "similarity": similarity.mean().item(),
-                "num_patches": output.num_patches.float().mean().item(),
-                "num_patches_aug": output.num_patches_aug.float().mean().item(),
-            },
-            step=i,
-        )
-        if i + 1 >= MAX_BATCHES:
-            break
+trainer = L.Trainer(limit_predict_batches=MAX_BATCHES)
+results = trainer.predict(predictor, dataloaders=loader)
+
+for i, result in enumerate(results):
+    print(f"batch {i}: simsiam_loss={result['simsiam_loss']:.4f}")
+    wandb.log(result, step=i)
 
 wandb.finish()

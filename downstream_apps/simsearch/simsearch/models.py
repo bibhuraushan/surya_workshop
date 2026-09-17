@@ -68,3 +68,79 @@ class SimSearchBaseline(nn.Module):
             num_patches=mask_tokens.sum(dim=1),  # (B,)
             num_patches_aug=mask_tokens_aug.sum(dim=1),  # (B,)
         )
+
+
+class SimSiamOutput(NamedTuple):
+    p: torch.Tensor  # (B, D), predictor output for `out`
+    p_aug: torch.Tensor  # (B, D), predictor output for `out_aug`
+    z: torch.Tensor  # (B, D), stop-gradient target = out.detach()
+    z_aug: torch.Tensor  # (B, D), stop-gradient target = out_aug.detach()
+
+
+class SimSiamProjectionHead(nn.Module):
+    """3-layer projection MLP f_proj(y) -> z, as in SimSiam (Chen & He, 2020)."""
+
+    def __init__(self, dim: int, hidden_dim: int | None = None):
+        super().__init__()
+        hidden_dim = hidden_dim or dim
+        self.net = nn.Sequential(
+            nn.Linear(dim, hidden_dim, bias=False),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, hidden_dim, bias=False),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, dim, bias=False),
+            nn.BatchNorm1d(dim),
+        )
+
+    def forward(self, y: torch.Tensor) -> torch.Tensor:
+        return self.net(y)
+
+
+class SimSiamHead(nn.Module):
+    """2-layer prediction MLP h(z) -> p, as in SimSiam (Chen & He, 2020)."""
+
+    def __init__(self, dim: int, hidden_dim: int | None = None):
+        super().__init__()
+        hidden_dim = hidden_dim or dim
+        self.net = nn.Sequential(
+            nn.Linear(dim, hidden_dim, bias=False),
+            nn.BatchNorm1d(hidden_dim),
+            nn.ReLU(inplace=True),
+            nn.Linear(hidden_dim, dim),  # no BN after this one, so bias stays
+        )
+
+    def forward(self, z: torch.Tensor) -> torch.Tensor:
+        return self.net(z)
+
+
+class SimSiamModel(nn.Module):
+    """SimSiam-style self-supervised heads on top of a (frozen) SimSearchBaseline.
+
+    encoder (frozen Surya backbone, via `baseline`) -> projection head -> prediction
+    head, following Chen & He 2020. Only the projection/prediction heads are
+    trainable. `z`/`z_aug` are the PROJECTION head's detached outputs (the
+    stop-gradient targets) -- not the raw encoder embeddings. The SimSiam loss
+    (not implemented here) pairs each `p` with the OTHER view's detached `z`,
+    e.g. 0.5 * (-cos_sim(p, z_aug) - cos_sim(p_aug, z)).mean().
+    """
+
+    def __init__(
+        self, baseline: nn.Module, embed_dim: int = 1280, hidden_dim: int | None = None
+    ):
+        super().__init__()
+        self.baseline = baseline
+        self.projector = SimSiamProjectionHead(embed_dim, hidden_dim)
+        self.predictor = SimSiamHead(embed_dim, hidden_dim)
+
+    def forward(self, batch) -> SimSiamOutput:
+        output = self.baseline(batch)  # SimSearchOutput
+        z = self.projector(output.out)
+        z_aug = self.projector(output.out_aug)
+        return SimSiamOutput(
+            p=self.predictor(z),
+            p_aug=self.predictor(z_aug),
+            z=z.detach(),
+            z_aug=z_aug.detach(),
+        )
